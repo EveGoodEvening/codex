@@ -179,15 +179,19 @@ use super::footer::inset_footer_hint_area;
 use super::footer::max_left_width_for_right;
 use super::footer::passive_footer_status_line;
 use super::footer::render_context_right;
+use super::footer::render_context_right_on_row;
 use super::footer::render_footer_from_props;
 use super::footer::render_footer_hint_items;
 use super::footer::render_footer_line;
+use super::footer::render_footer_lines;
 use super::footer::reset_mode_after_activity;
 use super::footer::side_conversation_context_line;
 use super::footer::single_line_footer_layout;
 use super::footer::status_line_right_indicator_line;
 use super::footer::toggle_shortcut_mode;
 use super::footer::uses_passive_footer_status_layout;
+use super::footer::wrapped_status_line_height;
+use super::footer::wrapped_status_line_rows;
 use super::paste_burst::CharDecision;
 use super::paste_burst::PasteBurst;
 use super::skill_popup::MentionItem;
@@ -778,10 +782,7 @@ impl ChatComposer {
         self.windows_degraded_sandbox_active = enabled;
     }
     fn layout_areas(&self, area: Rect) -> [Rect; 4] {
-        let footer_props = self.footer_props();
-        let footer_hint_height = self
-            .custom_footer_height()
-            .unwrap_or_else(|| footer_height(&footer_props));
+        let footer_hint_height = self.footer_hint_height_for_width(area.width);
         let footer_spacing = Self::footer_spacing(footer_hint_height);
         let footer_total_height = footer_hint_height + footer_spacing;
         let popup_constraint = match &self.active_popup {
@@ -819,6 +820,51 @@ impl ChatComposer {
         textarea_rect.y = textarea_rect.y.saturating_add(consumed);
         textarea_rect.height = textarea_rect.height.saturating_sub(consumed);
         [composer_rect, remote_images_rect, textarea_rect, popup_rect]
+    }
+
+    fn footer_hint_height_for_width(&self, width: u16) -> u16 {
+        if let Some(height) = self.custom_footer_height() {
+            return height;
+        }
+
+        let footer_props = self.footer_props();
+        if uses_passive_footer_status_layout(&footer_props)
+            && let Some(line) = passive_footer_status_line(&footer_props)
+        {
+            let show_cycle_hint =
+                !footer_props.is_task_running && self.collaboration_mode_indicator.is_some();
+            let right_width = self
+                .status_line_right_indicator_for_width(width, show_cycle_hint)
+                .as_ref()
+                .map(|line| line.width() as u16)
+                .unwrap_or(0);
+            return wrapped_status_line_height(width, &line, right_width);
+        }
+
+        footer_height(&footer_props)
+    }
+
+    fn status_line_right_indicator_for_width(
+        &self,
+        width: u16,
+        show_cycle_hint: bool,
+    ) -> Option<Line<'static>> {
+        if let Some(label) = self.side_conversation_context_label.as_ref() {
+            return Some(side_conversation_context_line(label));
+        }
+        if let Some(line) = self.shell_mode_footer_line() {
+            return Some(line);
+        }
+
+        let area = Rect::new(0, 0, width, 1);
+        let full = self.mode_indicator_line(show_cycle_hint);
+        if full.as_ref().is_some_and(|line| {
+            max_left_width_for_right(area, line.width() as u16).unwrap_or(0) > 0
+        }) {
+            return full;
+        }
+
+        self.mode_indicator_line(/*show_cycle_hint*/ false)
     }
 
     fn footer_spacing(footer_hint_height: u16) -> u16 {
@@ -4225,10 +4271,7 @@ impl Renderable for ChatComposer {
     }
 
     fn desired_height(&self, width: u16) -> u16 {
-        let footer_props = self.footer_props();
-        let footer_hint_height = self
-            .custom_footer_height()
-            .unwrap_or_else(|| footer_height(&footer_props));
+        let footer_hint_height = self.footer_hint_height_for_width(width);
         let footer_spacing = Self::footer_spacing(footer_hint_height);
         let footer_total_height = footer_hint_height + footer_spacing;
         const COLS_WITH_MARGIN: u16 = LIVE_PREFIX_COLS + 1;
@@ -4290,9 +4333,7 @@ impl ChatComposer {
                     | FooterMode::ShortcutOverlay
                     | FooterMode::EscHint => false,
                 };
-                let custom_height = self.custom_footer_height();
-                let footer_hint_height =
-                    custom_height.unwrap_or_else(|| footer_height(&footer_props));
+                let footer_hint_height = self.footer_hint_height_for_width(area.width);
                 let footer_spacing = Self::footer_spacing(footer_hint_height);
                 let hint_rect = if footer_spacing > 0 && footer_hint_height > 0 {
                     let [_, hint_rect] = Layout::vertical([
@@ -4318,18 +4359,9 @@ impl ChatComposer {
                         ),
                     );
                 } else {
-                    let available_width =
-                        hint_rect.width.saturating_sub(FOOTER_INDENT_COLS as u16) as usize;
                     let status_line_active = uses_passive_footer_status_layout(&footer_props);
                     let combined_status_line = if status_line_active {
                         passive_footer_status_line(&footer_props)
-                    } else {
-                        None
-                    };
-                    let mut truncated_status_line = if status_line_active {
-                        combined_status_line.as_ref().map(|line| {
-                            truncate_line_with_ellipsis_if_overflow(line.clone(), available_width)
-                        })
                     } else {
                         None
                     };
@@ -4339,7 +4371,22 @@ impl ChatComposer {
                         self.collaboration_mode_indicator
                     };
                     let active_footer_hint_override = self.footer_hint_override.as_ref();
-                    let mut left_width = if self.footer_flash_visible() {
+                    let right_line = if let Some(label) =
+                        self.side_conversation_context_label.as_ref()
+                    {
+                        Some(side_conversation_context_line(label))
+                    } else if let Some(line) = self.shell_mode_footer_line() {
+                        Some(line)
+                    } else if status_line_active {
+                        self.status_line_right_indicator_for_width(hint_rect.width, show_cycle_hint)
+                    } else {
+                        Some(self.right_footer_line_with_context())
+                    };
+                    let right_width = right_line.as_ref().map(|l| l.width() as u16).unwrap_or(0);
+                    let wrapped_status_lines = combined_status_line
+                        .as_ref()
+                        .map(|line| wrapped_status_line_rows(hint_rect.width, line, right_width));
+                    let left_width = if self.footer_flash_visible() {
                         self.footer_flash
                             .as_ref()
                             .map(|flash| flash.line.width() as u16)
@@ -4347,8 +4394,9 @@ impl ChatComposer {
                     } else if let Some(items) = active_footer_hint_override {
                         footer_hint_items_width(items)
                     } else if status_line_active {
-                        truncated_status_line
+                        wrapped_status_lines
                             .as_ref()
+                            .and_then(|lines| lines.first())
                             .map(|line| line.width() as u16)
                             .unwrap_or(0)
                     } else {
@@ -4360,34 +4408,6 @@ impl ChatComposer {
                             show_queue_hint,
                         )
                     };
-                    let right_line =
-                        if let Some(label) = self.side_conversation_context_label.as_ref() {
-                            Some(side_conversation_context_line(label))
-                        } else if let Some(line) = self.shell_mode_footer_line() {
-                            Some(line)
-                        } else if status_line_active {
-                            let full = self.mode_indicator_line(show_cycle_hint);
-                            let compact = self.mode_indicator_line(/*show_cycle_hint*/ false);
-                            let full_width = full.as_ref().map(|l| l.width() as u16).unwrap_or(0);
-                            if can_show_left_with_context(hint_rect, left_width, full_width) {
-                                full
-                            } else {
-                                compact
-                            }
-                        } else {
-                            Some(self.right_footer_line_with_context())
-                        };
-                    let right_width = right_line.as_ref().map(|l| l.width() as u16).unwrap_or(0);
-                    if status_line_active
-                        && let Some(max_left) = max_left_width_for_right(hint_rect, right_width)
-                        && left_width > max_left
-                        && let Some(line) = combined_status_line.as_ref().map(|line| {
-                            truncate_line_with_ellipsis_if_overflow(line.clone(), max_left as usize)
-                        })
-                    {
-                        left_width = line.width() as u16;
-                        truncated_status_line = Some(line);
-                    }
                     let can_show_left_and_context =
                         can_show_left_with_context(hint_rect, left_width, right_width);
                     let has_override =
@@ -4417,7 +4437,9 @@ impl ChatComposer {
                             | FooterMode::ShortcutOverlay => None,
                         }
                     };
-                    let show_right = if matches!(
+                    let show_right = if status_line_active {
+                        right_line.is_some()
+                    } else if matches!(
                         footer_props.mode,
                         FooterMode::EscHint
                             | FooterMode::HistorySearch
@@ -4435,31 +4457,15 @@ impl ChatComposer {
                     if let Some((summary_left, _)) = single_line_layout {
                         match summary_left {
                             SummaryLeft::Default => {
-                                if status_line_active {
-                                    if let Some(line) = truncated_status_line.clone() {
-                                        render_footer_line(hint_rect, buf, line);
-                                    } else {
-                                        render_footer_from_props(
-                                            hint_rect,
-                                            buf,
-                                            &footer_props,
-                                            left_mode_indicator,
-                                            show_cycle_hint,
-                                            show_shortcuts_hint,
-                                            show_queue_hint,
-                                        );
-                                    }
-                                } else {
-                                    render_footer_from_props(
-                                        hint_rect,
-                                        buf,
-                                        &footer_props,
-                                        left_mode_indicator,
-                                        show_cycle_hint,
-                                        show_shortcuts_hint,
-                                        show_queue_hint,
-                                    );
-                                }
+                                render_footer_from_props(
+                                    hint_rect,
+                                    buf,
+                                    &footer_props,
+                                    left_mode_indicator,
+                                    show_cycle_hint,
+                                    show_shortcuts_hint,
+                                    show_queue_hint,
+                                );
                             }
                             SummaryLeft::Custom(line) => {
                                 render_footer_line(hint_rect, buf, line);
@@ -4473,8 +4479,8 @@ impl ChatComposer {
                     } else if let Some(items) = active_footer_hint_override {
                         render_footer_hint_items(hint_rect, buf, items);
                     } else if status_line_active {
-                        if let Some(line) = truncated_status_line {
-                            render_footer_line(hint_rect, buf, line);
+                        if let Some(lines) = wrapped_status_lines {
+                            render_footer_lines(hint_rect, buf, lines);
                         }
                     } else {
                         render_footer_from_props(
@@ -4488,7 +4494,11 @@ impl ChatComposer {
                         );
                     }
                     if show_right && let Some(line) = &right_line {
-                        render_context_right(hint_rect, buf, line);
+                        if status_line_active {
+                            render_context_right_on_row(hint_rect, buf, line, 0);
+                        } else {
+                            render_context_right(hint_rect, buf, line);
+                        }
                     }
                     if status_line_active
                         && let Some(url) = self.status_line_hyperlink_url.as_deref()
@@ -4663,6 +4673,39 @@ mod tests {
     use crate::bottom_pane::textarea::TextArea;
     use tokio::sync::mpsc::unbounded_channel;
 
+    fn test_composer() -> ChatComposer {
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let sender = AppEventSender::new(tx);
+        ChatComposer::new(
+            /*has_input_focus*/ true,
+            sender,
+            /*enhanced_keys_supported*/ true,
+            "Ask Codex to do anything".to_string(),
+            /*disable_paste_burst*/ false,
+        )
+    }
+
+    fn render_composer(composer: &ChatComposer, width: u16) -> (Buffer, Rect) {
+        let height = composer.desired_height(width);
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        composer.render(area, &mut buf);
+        (buf, area)
+    }
+
+    fn row_to_string(buf: &Buffer, area: Rect, y: u16) -> String {
+        (0..area.width)
+            .map(|x| buf[(x, y)].symbol().chars().next().unwrap_or(' '))
+            .collect()
+    }
+
+    fn buffer_to_string(buf: &Buffer, area: Rect) -> String {
+        (0..area.height)
+            .map(|y| row_to_string(buf, area, y))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     fn footer_hint_row_is_separated_from_composer() {
         let (tx, _rx) = unbounded_channel::<AppEvent>();
@@ -4836,8 +4879,7 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
         setup(&mut composer);
-        let footer_props = composer.footer_props();
-        let footer_lines = footer_height(&footer_props);
+        let footer_lines = composer.footer_hint_height_for_width(width);
         let footer_spacing = ChatComposer::footer_spacing(footer_lines);
         let height = footer_lines + footer_spacing + 8;
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -4877,11 +4919,11 @@ mod tests {
         );
         composer.is_zellij = true;
         setup(&mut composer);
-        let footer_props = composer.footer_props();
-        let footer_lines = footer_height(&footer_props);
+        let width = 100;
+        let footer_lines = composer.footer_hint_height_for_width(width);
         let footer_spacing = ChatComposer::footer_spacing(footer_lines);
         let height = footer_lines + footer_spacing + 8;
-        let mut terminal = Terminal::new(TestBackend::new(100, height)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|f| composer.render(f.area(), f.buffer_mut()))
             .unwrap();
@@ -5013,6 +5055,88 @@ mod tests {
                 composer.set_text_content("!".to_string(), Vec::new(), Vec::new());
                 let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             },
+        );
+    }
+
+    #[test]
+    fn status_line_wraps_when_terminal_is_narrow() {
+        let mut composer = test_composer();
+        composer.set_status_line_enabled(/*enabled*/ true);
+        composer.set_status_line(Some(Line::from(
+            "model-alpha project-beta branch-gamma context-delta tail-epsilon",
+        )));
+
+        let narrow_height = composer.desired_height(28);
+        let wide_height = composer.desired_height(100);
+        assert!(
+            narrow_height > wide_height,
+            "narrow statusline should reserve more rows: {narrow_height} <= {wide_height}",
+        );
+
+        let (buf, area) = render_composer(&composer, 28);
+        let screen = buffer_to_string(&buf, area);
+        assert!(screen.contains("model-alpha"), "screen was:\n{screen}");
+        assert!(screen.contains("tail-epsilon"), "screen was:\n{screen}");
+        assert!(
+            !screen.contains('…'),
+            "statusline should wrap, not truncate:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn status_line_height_tracks_width_changes() {
+        let mut composer = test_composer();
+        composer.set_status_line_enabled(/*enabled*/ true);
+        composer.set_status_line(Some(Line::from(
+            "model-alpha project-beta branch-gamma context-delta tail-epsilon",
+        )));
+
+        assert!(composer.desired_height(24) > composer.desired_height(80));
+        assert!(
+            composer.footer_hint_height_for_width(24) > composer.footer_hint_height_for_width(80)
+        );
+    }
+
+    #[test]
+    fn status_line_breaks_long_unspaced_segments() {
+        let mut composer = test_composer();
+        composer.set_status_line_enabled(/*enabled*/ true);
+        composer.set_status_line(Some(Line::from("abcdefghijklmnopqrstuvwxyz0123456789")));
+
+        assert!(composer.footer_hint_height_for_width(16) > 1);
+        let (buf, area) = render_composer(&composer, 16);
+        let screen = buffer_to_string(&buf, area);
+        assert!(screen.contains("abcd"), "screen was:\n{screen}");
+        assert!(screen.contains("6789"), "screen was:\n{screen}");
+        assert!(
+            !screen.contains('…'),
+            "statusline should break words, not truncate:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn status_line_right_indicator_stays_on_first_wrapped_row() {
+        let mut composer = test_composer();
+        composer.set_status_line_enabled(/*enabled*/ true);
+        composer.set_status_line(Some(Line::from(
+            "model-alpha project-beta branch-gamma context-delta tail-epsilon",
+        )));
+        composer.set_collaboration_modes_enabled(/*enabled*/ true);
+        composer.set_collaboration_mode_indicator(Some(CollaborationModeIndicator::Plan));
+
+        let (buf, area) = render_composer(&composer, 46);
+        let footer_height = composer.footer_hint_height_for_width(area.width);
+        assert!(footer_height > 1);
+        let footer_start = area.height - footer_height;
+        let first_footer_row = row_to_string(&buf, area, footer_start);
+        let last_footer_row = row_to_string(&buf, area, area.height - 1);
+        assert!(
+            first_footer_row.contains("Plan mode"),
+            "first footer row was: {first_footer_row:?}",
+        );
+        assert!(
+            !last_footer_row.contains("Plan mode"),
+            "right indicator should not render on the last wrapped row: {last_footer_row:?}",
         );
     }
 

@@ -46,6 +46,8 @@ use crate::key_hint::KeyBinding;
 use crate::render::line_utils::prefix_lines;
 use crate::status::format_tokens_compact;
 use crate::ui_consts::FOOTER_INDENT_COLS;
+use crate::wrapping::RtOptions;
+use crate::wrapping::word_wrap_lines;
 use crossterm::event::KeyCode;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -251,14 +253,50 @@ pub(crate) fn footer_height(props: &FooterProps) -> u16 {
     .len() as u16
 }
 
-/// Render a single precomputed footer line.
-pub(crate) fn render_footer_line(area: Rect, buf: &mut Buffer, line: Line<'static>) {
+pub(crate) fn wrapped_status_line_rows(
+    area_width: u16,
+    status_line: &Line<'static>,
+    right_width: u16,
+) -> Vec<Line<'static>> {
+    let available_width = area_width.saturating_sub(FOOTER_INDENT_COLS as u16).max(1);
+    let wrap_width = if right_width == 0 {
+        available_width
+    } else {
+        let area = Rect::new(0, 0, area_width, 1);
+        max_left_width_for_right(area, right_width)
+            .unwrap_or(available_width)
+            .max(1)
+    };
+
+    word_wrap_lines(
+        std::iter::once(status_line.clone()),
+        RtOptions::new(usize::from(wrap_width)).break_words(true),
+    )
+}
+
+pub(crate) fn wrapped_status_line_height(
+    area_width: u16,
+    status_line: &Line<'static>,
+    right_width: u16,
+) -> u16 {
+    wrapped_status_line_rows(area_width, status_line, right_width)
+        .len()
+        .try_into()
+        .unwrap_or(u16::MAX)
+}
+
+pub(crate) fn render_footer_lines(area: Rect, buf: &mut Buffer, lines: Vec<Line<'static>>) {
     Paragraph::new(prefix_lines(
-        vec![line],
+        lines,
         " ".repeat(FOOTER_INDENT_COLS).into(),
         " ".repeat(FOOTER_INDENT_COLS).into(),
     ))
     .render(area, buf);
+}
+
+/// Render a single precomputed footer line.
+pub(crate) fn render_footer_line(area: Rect, buf: &mut Buffer, line: Line<'static>) {
+    render_footer_lines(area, buf, vec![line]);
 }
 
 /// Render footer content directly from `FooterProps`.
@@ -651,6 +689,15 @@ pub(crate) fn can_show_left_with_context(area: Rect, left_width: u16, context_wi
 }
 
 pub(crate) fn render_context_right(area: Rect, buf: &mut Buffer, line: &Line<'static>) {
+    render_context_right_on_row(area, buf, line, area.height.saturating_sub(1));
+}
+
+pub(crate) fn render_context_right_on_row(
+    area: Rect,
+    buf: &mut Buffer,
+    line: &Line<'static>,
+    row_offset: u16,
+) {
     if area.is_empty() {
         return;
     }
@@ -659,7 +706,7 @@ pub(crate) fn render_context_right(area: Rect, buf: &mut Buffer, line: &Line<'st
     let Some(mut x) = right_aligned_x(area, context_width) else {
         return;
     };
-    let y = area.y + area.height.saturating_sub(1);
+    let y = area.y + row_offset.min(area.height.saturating_sub(1));
     let max_x = area.x.saturating_add(area.width);
 
     for span in &line.spans {
